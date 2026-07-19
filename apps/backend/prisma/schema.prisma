@@ -1,0 +1,288 @@
+datasource db {
+provider = "postgresql"
+url = env("DATABASE_URL")
+}
+
+generator client {
+provider = "prisma-client-js"
+}
+
+enum MerchantStatus {
+ACTIVE
+SUSPENDED
+PENDING_VERIFICATION
+}
+
+enum InvoiceStatus {
+PENDING
+DETECTED
+CONFIRMED
+COMPLETED
+EXPIRED
+FAILED
+}
+
+enum LedgerAccountType {
+ASSET // System-managed wallet balances
+LIABILITY // Owed to merchants (UNSETTLED, SETTLED)
+REVENUE // Collected transaction fees
+EXPENSE // Network/Gas fees spent on sweeps
+}
+
+enum WebhookStatus {
+SUCCESS
+FAILED
+RETRYING
+}
+
+enum SettlementStatus {
+PENDING
+PROCESSING
+COMPLETED
+FAILED
+}
+
+enum BlockchainTxType {
+DEPOSIT
+SWEEP
+WITHDRAWAL
+}
+
+enum BlockchainTxStatus {
+PENDING
+CONFIRMED
+FAILED
+}
+
+enum CryptoNetwork {
+BITCOIN
+BSC
+SOLANA
+TON
+TRON
+}
+
+model Merchant {
+id String @id @default(uuid()) @db.Uuid
+email String @unique
+passwordHash String
+businessName String
+status MerchantStatus @default(ACTIVE)
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+deletedAt DateTime?
+
+// Relations
+apiKeys ApiKey[]
+invoices Invoice[]
+webhookConfigs WebhookConfig[]
+ledgerAccounts LedgerAccount[]
+settlements Settlement[]
+auditLogs AuditLog[]
+
+@@map("merchants")
+}
+
+model ApiKey {
+id String @id @default(uuid()) @db.Uuid
+merchantId String @db.Uuid
+name String
+keyHash String @unique // Sha-256 hashed api key
+keyPrefix String // Plaintext visible prefix (e.g. tg_live_...)
+isActive Boolean @default(true)
+createdAt DateTime @default(now())
+lastUsedAt DateTime?
+expiresAt DateTime?
+
+// Relations
+merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+@@index([merchantId])
+@@map("api_keys")
+}
+
+model WebhookConfig {
+id String @id @default(uuid()) @db.Uuid
+merchantId String @db.Uuid
+url String
+secret String // HMAC signing secret
+isActive Boolean @default(true)
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+
+// Relations
+merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+@@unique([merchantId, url])
+@@map("webhook_configs")
+}
+
+model WalletAddress {
+id String @id @default(uuid()) @db.Uuid
+address String @unique
+network CryptoNetwork @default(TRON)
+derivationIndex Int // HD BIP44 child index per network
+isAllocated Boolean @default(false)
+createdAt DateTime @default(now())
+allocatedAt DateTime?
+
+// Relations
+invoice Invoice?
+
+@@unique([network, derivationIndex])
+@@map("wallet_addresses")
+}
+
+model Invoice {
+id String @id @default(uuid()) @db.Uuid
+merchantId String @db.Uuid
+walletAddressId String? @unique @db.Uuid
+amount Decimal @db.Decimal(20, 6) // Base amount in USDT
+amountPaid Decimal @default(0) @db.Decimal(36, 18)
+cryptoAmount Decimal? @db.Decimal(36, 18) // Amount in selected crypto
+status InvoiceStatus @default(PENDING)
+currency String @default("USDT")
+network CryptoNetwork?
+expiresAt DateTime
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+metadata Json?
+
+// Relations
+merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+walletAddress WalletAddress? @relation(fields: [walletAddressId], references: [id], onDelete: Restrict)
+transactions BlockchainTransaction[]
+webhookDeliveries WebhookDelivery[]
+
+@@index([merchantId, status])
+@@map("invoices")
+}
+
+model BlockchainTransaction {
+id String @id @default(uuid()) @db.Uuid
+invoiceId String? @db.Uuid
+txHash String @unique // TRON Tx ID
+amount Decimal @db.Decimal(20, 6)
+fromAddress String
+toAddress String
+type BlockchainTxType
+status BlockchainTxStatus @default(PENDING)
+blockNumber BigInt
+confirmations Int @default(0)
+feeLimit BigInt? // Tron TRX energy/bandwidth fee details
+feeUsed BigInt?
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+
+// Relations
+invoice Invoice? @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+ledgerTransactions LedgerTransaction[]
+
+@@index([toAddress, status])
+@@index([txHash])
+@@map("blockchain_transactions")
+}
+
+model LedgerAccount {
+id String @id @default(uuid()) @db.Uuid
+merchantId String? @db.Uuid // Nullable for system-owned accounts (Treasury, Revenue, Expenses)
+name String
+type LedgerAccountType
+currency String @default("USDT")
+balance Decimal @default(0) @db.Decimal(20, 6)
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+
+// Relations
+merchant Merchant? @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+entries LedgerEntry[]
+
+@@unique([merchantId, name])
+@@map("ledger_accounts")
+}
+
+model LedgerTransaction {
+id String @id @default(uuid()) @db.Uuid
+referenceType String // INVOICE_DEPOSIT, MERCHANT_WITHDRAWAL, SWEEP_EXPENSE, SYSTEM_FEE
+referenceId String @db.Uuid // ID of the triggering business entity (e.g. Invoice ID, Settlement ID)
+blockchainTxId String? @db.Uuid
+description String?
+createdAt DateTime @default(now())
+
+// Relations
+blockchainTx BlockchainTransaction? @relation(fields: [blockchainTxId], references: [id])
+entries LedgerEntry[]
+
+@@index([referenceId])
+@@map("ledger_transactions")
+}
+
+model LedgerEntry {
+id String @id @default(uuid()) @db.Uuid
+ledgerTransactionId String @db.Uuid
+ledgerAccountId String @db.Uuid
+debit Decimal @db.Decimal(20, 6) // Positive or 0
+credit Decimal @db.Decimal(20, 6) // Positive or 0
+createdAt DateTime @default(now())
+
+// Relations
+ledgerTransaction LedgerTransaction @relation(fields: [ledgerTransactionId], references: [id], onDelete: Restrict)
+ledgerAccount LedgerAccount @relation(fields: [ledgerAccountId], references: [id], onDelete: Restrict)
+
+@@index([ledgerTransactionId]) // Highly critical for fast balancing calculations
+@@map("ledger_entries")
+}
+
+model WebhookDelivery {
+id String @id @default(uuid()) @db.Uuid
+invoiceId String @db.Uuid
+url String
+payload Json
+statusCode Int?
+status WebhookStatus
+errorMessage String?
+retryCount Int @default(0)
+nextRetryAt DateTime?
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+
+// Relations
+invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+@@index([status, nextRetryAt])
+@@map("webhook_deliveries")
+}
+
+model Settlement {
+id String @id @default(uuid()) @db.Uuid
+merchantId String @db.Uuid
+amount Decimal @db.Decimal(36, 18)
+fee Decimal @db.Decimal(20, 6)
+netAmount Decimal @db.Decimal(20, 6)
+destinationAddress String
+status SettlementStatus @default(PENDING)
+txHash String? @unique
+createdAt DateTime @default(now())
+updatedAt DateTime @updatedAt
+
+// Relations
+merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+
+@@index([merchantId])
+@@map("settlements")
+}
+
+model AuditLog {
+id String @id @default(uuid()) @db.Uuid
+merchantId String? @db.Uuid // Nullable for system-triggered events
+action String // e.g. "USER_LOGIN", "API_KEY_CREATED", "AUTO_SWEEP_TRIGGERED"
+ipAddress String?
+userAgent String?
+metadata Json?
+createdAt DateTime @default(now())
+
+// Relations
+merchant Merchant? @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+@@map("audit_logs")
+}

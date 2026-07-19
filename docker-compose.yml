@@ -1,0 +1,118 @@
+version: '3.8'
+
+services:
+  # 1. Database Layer: PostgreSQL
+  postgres:
+    image: postgres:15-alpine
+    container_name: gateway-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gateway_user
+      POSTGRES_PASSWORD: gateway_secure_pwd_998
+      POSTGRES_DB: crypto_gateway_db
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U gateway_user -d crypto_gateway_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gateway_network
+
+  # 2. Cache & Locking Layer: Redis
+  redis:
+    image: redis:7-alpine
+    container_name: gateway-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gateway_network
+
+  # 3. Message Broker: RabbitMQ
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: gateway-rabbitmq
+    restart: unless-stopped
+    ports:
+      - '5672:5672'
+      - '15672:15672' # Admin management console UI
+    environment:
+      RABBITMQ_DEFAULT_USER: gateway_broker
+      RABBITMQ_DEFAULT_PASS: broker_secure_pwd_771
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gateway_network
+
+  # 4. Backend Service: NestJS Monolithic App
+  backend:
+    build:
+      context: ./apps/backend
+      dockerfile: Dockerfile
+    container_name: gateway-backend
+    restart: unless-stopped
+    ports:
+      - '4000:4000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      - PORT=4000
+      - DATABASE_URL=postgresql://gateway_user:gateway_secure_pwd_998@postgres:5432/crypto_gateway_db?schema=public
+      - REDIS_URL=redis://redis:6379
+      - RMQ_URL=amqp://gateway_broker:broker_secure_pwd_771@rabbitmq:5672
+      - JWT_SECRET=prod_super_secret_jwt_key_hash_88912
+      - JWT_REFRESH_SECRET=prod_super_secret_jwt_refresh_key_hash_11892
+      - TRON_USDT_CONTRACT_ADDRESS=TG3XXyExBkEe49mJu536g75pdnn157F179
+      - TRON_TREASURY_WALLET_ADDRESS=TBxS5sLgSpLdVE76g2T8Vd69eLh8vJ2b8E
+      - TRON_FULL_NODE_URL=https://api.shasta.trongrid.io
+      - HD_WALLET_MASTER_SEED_ENC=3a4b7654... # Encrypted mnemonic seed
+      - HD_WALLET_ENC_KEY=2b7e151628aed2a6abf7158809cf4f3c... # AES 32-byte hex key
+      - HD_WALLET_ENC_IV=3ad7e2b1c5f3e498... # 12-byte IV hex
+    networks:
+      - gateway_network
+
+  # 5. Frontend Service: Next.js SaaS UI
+  frontend:
+    build:
+      context: ./apps/frontend
+      dockerfile: Dockerfile
+    container_name: gateway-frontend
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    depends_on:
+      - backend
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:4000
+    networks:
+      - gateway_network
+
+networks:
+  gateway_network:
+    driver: overlay # Production swarm or custom bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
